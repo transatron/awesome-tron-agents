@@ -199,7 +199,7 @@ Transatron issues two key types per account:
 | **Dashboard** (manual) | One-time setup, small teams, initial testing |
 | **API registration** (`POST /api/v1/register`) | Automated onboarding, multi-tenant platforms, CI/CD pipelines |
 
-API registration creates an account in a single API call — ideal for automation. See the `transatron-integrator` agent for implementation details.
+API registration creates an account from one signed TRX or USDT deposit: the client repeats the same call until the deposit is confirmed (usually a minute or two) and gets the API keys. A USDT deposit needs no TRX on the sender. Design for one deposit per registration and persist its txid, so that a lost reply never leads to a second payment. See the `transatron-integrator` agent for implementation details.
 
 ## Common Concerns
 

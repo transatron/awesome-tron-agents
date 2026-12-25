@@ -55,7 +55,7 @@ When a user asks to test Transatron with a simple transfer, follow this approach
 - Email address (for registration — becomes dashboard login, never use a placeholder)
 - Recipient address (a distinct wallet — never send to self)
 
-**Step 1: Register (separate script).** Run once. Build and sign a 30 TRX deposit to `TFPzL92nmSxLVVNHoL5cbZ6tjSxfuKUBeD` using a public node — do NOT broadcast. POST the signed tx + real email to `POST /api/v1/register`. Save credentials to `.env`. Print all credentials — they are returned only once.
+**Step 1: Register (separate script).** Run once. Build and sign a 30 TRX deposit to `TFPzL92nmSxLVVNHoL5cbZ6tjSxfuKUBeD` using a public node — do NOT broadcast. Repeat `POST /api/v1/register` with the signed tx, the real email, `ts` and a message signature until it returns the credentials (see [Agentic Registration](#agentic-registration-programmatic-account-creation)). Save credentials to `.env` and print them.
 
 **Step 2: Send test transfer (separate script).** Use **account payment mode** (spender key) — simplest flow, single transaction:
 1. Single TronWeb instance pointing to `https://api.transatron.io` with spender key
@@ -767,7 +767,7 @@ All endpoints are on the Transatron `fullHost` base URL.
 
 | Method | Endpoint | Key | Description |
 |--------|----------|-----|-------------|
-| `POST` | `/api/v1/register` | None | Programmatic account creation |
+| `POST` | `/api/v1/register` | None | Programmatic account creation (repeat until it returns credentials) |
 | `GET` | `/api/v1/config` | Spender | Account config & balance |
 | `GET` | `/api/v1/orders` | Spender | Orders/history; `?order_id=<uuid>` or `?search=<txid>` for one order (final charge) |
 | `POST` | `/api/v1/coupon` | Spender | Create coupon (single-use) |
@@ -799,23 +799,29 @@ Key Transatron response fields to type when writing integration code:
 
 ## Agentic Registration (Programmatic Account Creation)
 
-The `POST /api/v1/register` endpoint enables fully automated account onboarding — no dashboard interaction required. Runnable example: [`agentic_register.ts`](https://github.com/transatron/examples_tronweb/blob/main/src/examples/agentic_register.ts) It accepts a signed (unbroadcasted) TRX or USDT deposit transaction and returns API keys, a temporary password, and account details in one call.
+The `POST /api/v1/register` endpoint enables fully automated account onboarding — no dashboard interaction required. It takes a signed (unbroadcasted) TRX or USDT deposit and a short signed message, sends the deposit to the network, and is **repeated until it returns** the API keys, a temporary password, and account details. Runnable example: [`agentic_register.ts`](https://github.com/transatron/examples_tronweb/blob/main/src/examples/agentic_register.ts). Full reference: https://docs.transatron.io/transatron_node_api/extended_api/account_management/POST_Register.md
 
 ### How It Works
 
-1. Build a TRX (or USDT) transfer to the Transatron payment address — do **not** broadcast it
-2. Sign the transaction locally
-3. Submit the signed transaction + email to `/api/v1/register`
-4. Receive and securely store the returned credentials
+1. Build one TRX (or USDT) transfer to the Transatron payment address with an expiration about 4 minutes ahead, and sign it — do **not** broadcast it. Save its txid
+2. Sign the text `transatron-register:<txid>:<email>:<ts>` with the same key, using `signMessageV2`. `txid` is lowercase hex without `0x`, `email` is lowercase without spaces around it, `ts` is the current unix time in **seconds**
+3. Call the endpoint with `{ transaction, email, ts, signature }`, without an API key
+4. While the reply has `status` `SUBMITTED` or `NOT_YET` (HTTP 202), repeat the call for the same deposit every `poll_after_seconds`. This usually takes a minute or two. A signature works for many calls until its `ts` is 300 seconds old; then sign the text again with a new `ts`
+5. The reply that contains `spender_api_key` (HTTP 200) is the final one: store the credentials
 
 The account is **fully operational immediately** — email verification happens asynchronously and does not block API usage. Until verified, `GET /api/v1/config` will include a `notice` array with a reminder.
 
-### Validation Rules
+**One deposit per registration.** Never sign a second deposit because a reply was lost, a call timed out, or the script crashed: the user would pay twice. Repeat the call for the first one. Sign a new deposit only after `DEPOSIT_FAILED` or `DEPOSIT_EXPIRED`, or if the first one was refused before it was sent.
 
-Transatron validates the deposit transaction before creating the account:
-- Transaction must **not** already exist on-chain
-- Recipient must be the designated payment address (`TFPzL92nmSxLVVNHoL5cbZ6tjSxfuKUBeD`)
-- Amount must meet the minimum deposit threshold for the token
+**Deposit already broadcast, or only the txid is left:** send `txid` instead of `transaction`; everything else stays the same. This works for 24 hours after the deposit was credited, if the sender's internal balance still holds the amount.
+
+### Deposit Rules
+
+- One TRX transfer, or one USDT `transfer(address,uint256)`, to the payment address (`TFPzL92nmSxLVVNHoL5cbZ6tjSxfuKUBeD`)
+- At least the minimum deposit for the token (the `DEPOSIT_TOO_SMALL` message states it)
+- Exactly one signature, by the sender's owner key. Multisig deposits are not supported
+- Expiration at least 45 seconds (USDT) or 15 seconds (TRX) and at most 5 minutes ahead. The default of 60 seconds leaves very little time
+- USDT only: Transatron covers the energy, so the sender needs no TRX, but `fee_limit` must still be high enough for the transfer's energy. No memo, and no TRX or TRC10 tokens attached
 
 ### Example
 
@@ -824,55 +830,121 @@ import { TronWeb } from 'tronweb';
 
 const DEPOSIT_ADDRESS = 'TFPzL92nmSxLVVNHoL5cbZ6tjSxfuKUBeD';
 const DEPOSIT_AMOUNT_SUN = 30_000_000; // 30 TRX
+const RETRY_CODES = ['REGISTER_BUSY', 'SOLIDITY_VIEW_UNAVAILABLE', 'ERROR'];
+const TIMEOUT_MS = 10 * 60 * 1000;
 
-// 1. Use a public node to build & sign (no Transatron key needed yet)
-const publicTronWeb = new TronWeb({
-  fullHost: 'https://api.trongrid.io',
-  privateKey: process.env.PRIVATE_KEY,
-});
+const sleep = (seconds: number) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 
+const privateKey = process.env.PRIVATE_KEY!;
+// The user's real email — becomes the dashboard login. Signed in this normalized form.
+const email = process.env.REGISTRATION_EMAIL!.trim().toLowerCase();
+
+// 1. Use a public node to build & sign (no Transatron key needed yet) — do NOT broadcast
+const publicTronWeb = new TronWeb({ fullHost: 'https://api.trongrid.io', privateKey });
 const senderAddress = publicTronWeb.defaultAddress.base58 as string;
 
-// 2. Build deposit tx with solidified block reference — do NOT broadcast
 const rawTx = await publicTronWeb.transactionBuilder.sendTrx(
   DEPOSIT_ADDRESS,
   DEPOSIT_AMOUNT_SUN,
   senderAddress,
 );
-const unsignedTx = await prepareTransaction(publicTronWeb, rawTx);
-const signedTx = await publicTronWeb.trx.sign(unsignedTx);
+// Without an API key, TronGrid refuses these requests (HTTP 429) when they are sent in one burst
+await sleep(1.5);
+// prepareTransaction: see tron-developer-tronweb. It counts from the solidified block, which is
+// about a minute old, so 240 leaves about 3 minutes
+const unsignedTx = await prepareTransaction(publicTronWeb, rawTx, { expirationSeconds: 240 });
+const transaction = await publicTronWeb.trx.sign(unsignedTx);
+const txid = transaction.txID;
+console.log('Deposit txid (save it, it continues an interrupted registration):', txid);
 
-// 3. Register via unauthenticated Transatron endpoint
-const response = await fetch('https://api.transatron.io/api/v1/register', {
-  method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({
-    transaction: signedTx,
-    email: process.env.REGISTRATION_EMAIL, // user's real email — becomes dashboard login
-  }),
-});
-const result = await response.json();
+// 2. Repeat the call for this one deposit until it returns the credentials
+async function registerUntilDone() {
+  const deadline = Date.now() + TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const ts = Math.floor(Date.now() / 1000);
+    const signature = await publicTronWeb.trx.signMessageV2(
+      `transatron-register:${txid}:${email}:${ts}`,
+      privateKey,
+    );
 
-// 4. Store these securely — they are only returned once!
+    let response: Response;
+    let reply: any;
+    try {
+      response = await fetch('https://api.transatron.io/api/v1/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transaction, email, ts, signature }),
+      });
+      reply = response.ok ? await response.json() : undefined;
+    } catch {
+      await sleep(5); // a lost reply says nothing about the deposit: repeat the same one
+      continue;
+    }
+    if (!reply) {
+      await sleep(Number(response.headers.get('Retry-After')) || 5); // HTTP 429 or 5xx
+      continue;
+    }
+
+    if (reply.spender_api_key) return reply;
+    if (reply.status) {
+      await sleep(reply.poll_after_seconds ?? 5); // SUBMITTED or NOT_YET
+      continue;
+    }
+
+    // Refusals are HTTP 200 with { code, message }
+    const otherTxid = reply.message?.match(/[0-9a-f]{64}/)?.[0];
+    if ((otherTxid && otherTxid !== txid) || !RETRY_CODES.includes(reply.code)) {
+      throw new Error(`${reply.code}: ${reply.message}`);
+    }
+    await sleep(10);
+  }
+  throw new Error(`No credentials yet. Do not make a new deposit; continue with txid ${txid}`);
+}
+
+const result = await registerUntilDone();
+
+// 3. Store these securely
 // result.spender_api_key     — spender key for balance operations
 // result.non_spender_api_key — non-spender key for client-safe usage
-// result.password             — temporary password
-// result.deposit_address      — address for future top-ups
-// result.balance_rtrx         — initial TFN balance
-// result.balance_usdt         — initial TFU balance
+// result.password            — temporary dashboard password
+// result.deposit_address     — address for future top-ups
+// result.balance_rtrx        — initial TFN balance (0 for a USDT deposit)
+// result.balance_usdt        — initial TFU balance (0 for a TRX deposit)
 ```
+
+### Refusals
+
+A refusal has HTTP status `200` and a body `{ code, message }`, so check the body and not only the status.
+
+| Code | What to do |
+|------|------------|
+| `REGISTER_BUSY` | Repeat the same request later. If the message names another transaction ID, this sender already has a deposit: register with that `txid` instead of paying again |
+| `SOLIDITY_VIEW_UNAVAILABLE`, `ERROR` | Repeat the same request later |
+| `DEPOSIT_FAILED`, `DEPOSIT_EXPIRED` | Nothing was credited: sign a new deposit |
+| `INVALID_DEPOSIT_TX`, `DEPOSIT_TOO_SMALL` | Fix what the message names and sign a new deposit |
+| `INSUFFICIENT_FUNDS` | Top up the sender |
+| `SIGNATURE_INVALID` | Check the signed text and the clock; sign again with a new `ts` |
+| `EMAIL_REFUSED` | Ask the user for another email and sign the message again; the deposit stays valid |
+| `SENDER_NOT_ELIGIBLE` | Use another address (this one may already belong to an account) |
+| `FREE_ENERGY_LIMIT` | USDT energy is not covered right now: try later, or broadcast the deposit through any TRON node and register with its `txid` |
+| `DEPOSIT_SPENT` | The sender's internal balance no longer holds the deposit: make a new one |
+| `CLAIM_EXPIRED` | Credited more than 24 hours ago: if it created an account, use the password reset in the Dashboard |
+| `TX_ALREADY_BOUND` | Use the email of the first request |
+| `ANON_REGISTER_DISABLED` | Register in the Dashboard |
+
+HTTP `429` means too many calls from this IP address: wait for the seconds in `Retry-After`.
 
 ### Key Differences from Dashboard Registration
 
 | Aspect | Dashboard | API (`/api/v1/register`) |
 |--------|-----------|--------------------------|
-| Deposit timing | After account creation | Part of the registration call |
+| Deposit timing | After account creation | Before the account exists: the endpoint sends it |
 | Email verification | Required before access | Account works immediately |
 | API keys | Obtained via Dashboard UI | Returned in API response |
 
 ### Critical Notes
 
-- **Credentials are returned once** — store `spender_api_key`, `non_spender_api_key`, and `password` immediately
+- **Store the credentials immediately** (`spender_api_key`, `non_spender_api_key`, `password`). If the final reply was lost, call again with a new `ts` and signature within 24 hours of the deposit being credited: the same account is returned with a **new** password, and the previous password stops working
 - **Email is the dashboard login** — the email address submitted during registration becomes the account's login credential for https://te.transatron.io. Combined with the returned `password`, it grants full dashboard access (key management, balance monitoring, settings). When implementing agentic registration, **always prompt the user for their real email** — never use placeholder values like `test@example.com`. A placeholder email means the user permanently loses dashboard access for that account.
 - No Transatron API key is needed for the registration call itself — the endpoint is unauthenticated
 - Use a public TRON node (e.g., TronGrid) to build the deposit transaction, not Transatron
@@ -947,8 +1019,8 @@ When writing Transatron integration code:
 7. Fall back to 131,000 energy for USDT transfers when estimation fails or returns 0
 8. Never expose spender keys in client-side code
 9. Implement balance replenishment for account payment mode — check thresholds and auto-deposit
-10. For programmatic onboarding, use `POST /api/v1/register` with a signed (unbroadcasted) deposit tx
-11. Store registration credentials immediately — they are only returned once
+10. For programmatic onboarding, sign **one** deposit tx (unbroadcasted, expiration about 4 minutes ahead) and repeat `POST /api/v1/register` with it, `ts` and a message signature until the reply contains the credentials; never sign a second deposit because a reply was lost
+11. Save the deposit's txid before the first register call, and store the returned credentials immediately
 12. Never submit the same transaction to both Transatron and another node
 13. Size `fee_limit` accurately per tx (estimate + 20% headroom, with a sanity cap) — Transatron uses it to quote and delegate. Never hardcode.
 14. Classify every broadcast reply ([Step 1](#step-1--classify-the-outcome-this-decides-whether-anything-may-be-rebuilt)): decode `message` and match the may-still-land prefix first; read both the node's top-level `code` and `transatron.code`; handle a `DUP_TRANSACTION_ERROR` whose `transatron` holds only `order_id`, or is absent
